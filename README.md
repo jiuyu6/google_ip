@@ -1,4 +1,4 @@
-# ip-reanchor + reanchor.sh 运维面板
+# ip-reanchor 可视化运维面板
 
 > **一句话**：引擎是原作者 [alexliyu7352](https://github.com/alexliyu7352/google_ip) 的
 > `google_ip` / `ip-reanchor`，**原样保留、一行未改**；
