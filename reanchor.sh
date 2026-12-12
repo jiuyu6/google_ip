@@ -129,16 +129,15 @@ err()   { printf '  %s[失败]%s %s\n' "$R" "$N" "$1"; }
 note()  { printf '  %s%s%s\n' "$DIM" "$1" "$N"; }
 
 pause() {
-  local a=""
+  local a="" rrc=0
   printf '\n'
-  printf '  %s按回车返回主菜单，输入 0 退出%s ' "$DIM" "$N"
-  if read -r a 2>/dev/null; then
-    case "$a" in
-      0|q|Q) printf '\n  已退出\n\n'; exit 0 ;;
-    esac
-  else
-    sleep 1
-  fi
+  printf '  %s按任意键返回主菜单，0 / q 退出%s ' "$DIM" "$N"
+  read -rn1 a 2>/dev/null || rrc=$?
+  [ "$rrc" -gt 128 ] && { printf '\n\n  已退出（配置不受影响）\n\n'; exit 0; }
+  case "$a" in
+    0|q|Q) printf '\n  已退出\n\n'; exit 0 ;;
+  esac
+  printf '\n'
 }
 
 # 交互确认，默认否；非交互环境自动取默认值，不会挂住
@@ -230,6 +229,13 @@ do_about() {
   printf '    许可        与原项目一致，以原仓库 LICENSE 为准\n'
   printf '\n'
 
+  printf '  %s卸载与重装%s\n' "$BD$C" "$N"
+  printf '    %sbash %s uninstall%s  一次确认后全清：cron、进程、m/c/l、别名、配置、数据、引擎\n' "$C" "$SCRIPT_NAME" "$N"
+  printf '    %s脚本本体保留不删%s，重装直接再跑一遍：%sbash %s%s\n' "$DIM" "$N" "$C" "$SCRIPT_NAME" "$N"
+  printf '    要换最新版：%scurl -fL# -o %s "%s/raw/main/reanchor.sh" && chmod +x %s && %s%s\n' \
+    "$C" "$SCRIPT_NAME" "${REPO_URL:-https://github.com/jiuyu6/google_ip}" "$SCRIPT_NAME" "$SCRIPT_NAME" "$N"
+  printf '\n'
+
   printf '  %s常用命令%s\n' "$BD$C" "$N"
   printf '    %sm%s 主菜单   %sc%s 巡检面板   %sl%s 日志\n' \
     "$G$BD" "$N" "$G$BD" "$N" "$G$BD" "$N"
@@ -278,9 +284,9 @@ show_intro() {
   printf '\n'
 
   printf '  %s────────────────────────────────────────────────────%s\n' "$DIM" "$N"
-  printf '  %s回车开始配置，Ctrl+C 退出%s\n' "$DIM" "$N"
+  printf '  %s按任意键开始配置，Ctrl+C 退出%s\n' "$DIM" "$N"
   printf '\n'
-  if [ -t 0 ]; then read -r _ 2>/dev/null || true; fi
+  if [ -t 0 ]; then read -rn1 _ 2>/dev/null || true; printf '\n'; fi
 }
 
 # 探测本机出口协议族可用性：输出 "v4状态|v6状态"（yes/no）
@@ -949,19 +955,51 @@ EOF
 }
 
 remove_wrapper() {
-  local rcfile bindir f done_any=0
+  local rcfile bindir f done_any=0 target d n
+  target="$SCRIPT_DIR/$SCRIPT_NAME"
   rcfile="${HOME:-/root}/.bashrc"
   if [ -f "$rcfile" ] && grep -q "# reanchor.sh：" "$rcfile" 2>/dev/null; then
     sed -i "\|# reanchor.sh：|d" "$rcfile" 2>/dev/null
     ok "已移除 shell 别名（$rcfile）"; done_any=1
   fi
+  # 兜底：早期版本写的 alias 没有注释标记，按「alias m/c/l/v/ipr=…reanchor」整行删
+  if [ -f "$rcfile" ] && grep -qE "alias[[:space:]]+(m|c|l|v|ipr)=.*reanchor\.(sh|py)" "$rcfile" 2>/dev/null; then
+    sed -i -E "/alias[[:space:]]+(m|c|l|v|ipr)=.*reanchor\.(sh|py)/d" "$rcfile" 2>/dev/null
+    ok "已移除早期版本留下的别名（$rcfile）"; done_any=1
+  fi
   bindir="${REANCHOR_BIN_DIR:-/usr/local/bin}"
+
+  # 判两个条件之一即认定是本脚本的命令：
+  #   1) 文件里有新标记「reanchor.sh 快捷」
+  #   2) 文件内容里出现本脚本的绝对路径（早期安装把整份面板灌进 c，没有标记）
+  _is_ours() {
+    grep -q "reanchor.sh 快捷" "$1" 2>/dev/null && return 0
+    grep -qF "$target" "$1" 2>/dev/null && return 0
+    return 1
+  }
+
+  # 先扫 /usr/local/bin 下所有文件（旧版可能叫 v / ipr / 别的名字）
   for f in "$bindir"/*; do
     [ -f "$f" ] || continue
-    if grep -q "reanchor.sh 快捷" "$f" 2>/dev/null; then
-      rm -f "$f" && { ok "已删除命令 $f"; done_any=1; }
+    if _is_ours "$f"; then
+      rm -f "$f" 2>/dev/null && { ok "已删除命令 $f"; done_any=1; }
     fi
   done
+
+  # 再兜底扫 PATH 里其它目录下的 m / c / l / v / ipr（只认指向本脚本的）
+  for d in $(printf '%s' "${PATH:-}" | tr ':' ' '); do
+    [ -d "$d" ] || continue
+    [ "$d" = "$bindir" ] && continue
+    for n in m c l v ipr; do
+      f="$d/$n"
+      [ -f "$f" ] || continue
+      if _is_ours "$f"; then
+        rm -f "$f" 2>/dev/null && { ok "已删除命令 $f"; done_any=1; }
+      fi
+    done
+  done
+
+  hash -r 2>/dev/null
   [ "$done_any" -eq 0 ] && note "没有需要删除的快捷命令"
   return 0
 }
@@ -1727,98 +1765,120 @@ do_clear() {
 
 # ---------------- 卸载 ----------------
 do_uninstall() {
-  local fail=0
+  local fail=0 self procs p
+  self="$SCRIPT_DIR/$SCRIPT_NAME"
 
-  title "[1/5] 移除定时任务"
+  # ---- 一次列清，一次确认；确认后不再逐项问 ----
+  title "彻底卸载 · 将清理以下全部内容"
+  printf '  %s1)%s crontab 里所有 reanchor 条目\n' "$Y" "$N"
+  printf '  %s2)%s 所有 reanchor 进程（reanchor.py run/probe）\n' "$Y" "$N"
+  printf '  %s3)%s shell 命令 m / c / l / v / ipr 与 .bashrc 里的别名\n' "$Y" "$N"
+  printf '  %s4)%s 配置文件  %s\n' "$Y" "$N" "$CONF"
+  printf '  %s5)%s 数据目录  %s（历史记录、日志、校验缓存）\n' "$Y" "$N" "$DATA_DIR"
+  printf '  %s6)%s 安装目录  %s（引擎代码）\n' "$Y" "$N" "$REPO_DIR"
+  printf '  %s保留)%s 脚本本体  %s（留着，方便以后直接 bash 重装）\n' "$Y" "$N" "$self"
+  if ! confirm "以上全部删除，不再单独询问。确认？" n; then
+    note "已取消，什么都没删"
+    return 0
+  fi
+
+  # ---- 1. cron ----
+  title "[1/6] 定时任务"
   if crontab -l 2>/dev/null | grep -q "reanchor"; then
     cron_drop_reanchor
     if crontab -l 2>/dev/null | grep -q "reanchor"; then
-      err "移除失败，请检查 crontab 权限"
-      fail=1
+      err "移除失败，请检查 crontab 权限"; fail=1
     else
       ok "crontab 中的 reanchor 条目已全部删除"
     fi
   else
-    note "crontab 中没有 reanchor 条目，跳过"
+    ok "crontab 本来就干净"
   fi
 
-  title "[2/5] 检查残留进程"
-  local procs
-  procs="$(pgrep -af 'reanchor\.py (run|probe)' 2>/dev/null | grep -vE 'pgrep|grep |tail |reanchor\.sh')"
+  # ---- 2. 进程 ----
+  title "[2/6] 进程"
+  procs="$(pgrep -af 'reanchor\.py' 2>/dev/null | grep -vE 'pgrep|grep ' | grep -v 'reanchor\.sh')"
   if [ -n "$procs" ]; then
     printf '%s\n' "$procs" | sed 's/^/     /'
-    if confirm "是否停止以上进程？" n; then
-      pgrep -f 'reanchor\.py' 2>/dev/null | while read -r p; do kill "$p" 2>/dev/null; done
-      sleep 2
-      if pgrep -f 'reanchor\.py' >/dev/null 2>&1; then
-        warn "仍有进程存活，尝试强制结束"
-        pgrep -f 'reanchor\.py' 2>/dev/null | while read -r p; do kill -9 "$p" 2>/dev/null; done
-        sleep 1
-      fi
-      if pgrep -f 'reanchor\.py' >/dev/null 2>&1; then
-        err "进程未能结束，请手动处理"
-        fail=1
-      else
-        ok "进程已停止"
-      fi
+    pgrep -f 'reanchor\.py' 2>/dev/null | while read -r p; do kill "$p" 2>/dev/null; done
+    sleep 2
+    pgrep -f 'reanchor\.py' >/dev/null 2>&1 && pgrep -f 'reanchor\.py' 2>/dev/null | while read -r p; do kill -9 "$p" 2>/dev/null; done
+    sleep 1
+    if pgrep -f 'reanchor\.py' >/dev/null 2>&1; then
+      err "仍有进程存活，请手动：pkill -9 -f reanchor.py"; fail=1
     else
-      note "保留进程继续运行（cron 已移除，不会再自动启动新轮）"
+      ok "进程已全部停止"
     fi
   else
-    ok "无残留进程"
+    ok "没有在跑的 reanchor 进程"
   fi
 
-  title "[2.5/5] 快捷命令与配置"
+  # ---- 3. 命令 + 别名 + 配置 ----
+  title "[3/6] 命令 / 别名 / 配置"
   remove_wrapper
+  local n
+  for n in m c l v ipr; do unalias "$n" 2>/dev/null; done
+  hash -r 2>/dev/null
   if [ -f "$CONF" ]; then
-    if rm -f "$CONF" 2>/dev/null; then
-      ok "已删除配置文件 $CONF"
-      note "下次重新拉取运行时会重新走首次安装向导"
-    else
-      warn "配置文件删除失败，请手动删除：$CONF"
-      fail=1
-    fi
+    rm -f "$CONF" 2>/dev/null && ok "已删除配置 $CONF" || { warn "删除失败：$CONF"; fail=1; }
   else
-    note "没有配置文件，无需删除"
+    ok "没有配置文件"
   fi
 
-  title "[3/5] 数据目录"
+  # ---- 4. 数据目录 ----
+  title "[4/6] 数据目录"
   note "$DATA_DIR"
   if [ -d "$DATA_DIR" ]; then
     du -sh "$DATA_DIR" 2>/dev/null | sed 's/^/     /'
-    if confirm "是否删除整个数据目录（含历史记录与日志）？" n; then
-      rm -rf "$DATA_DIR" && ok "已删除 $DATA_DIR" || { err "删除失败"; fail=1; }
-    else
-      note "保留数据目录"
-    fi
+    rm -rf "$DATA_DIR" 2>/dev/null && ok "已删除 $DATA_DIR" || { err "删除失败：$DATA_DIR"; fail=1; }
   else
-    note "数据目录不存在，跳过"
+    ok "数据目录不存在"
   fi
 
-  title "[4/5] 安装目录"
+  # ---- 5. 安装目录 ----
+  title "[5/6] 安装目录"
   note "$REPO_DIR"
   if [ -d "$REPO_DIR" ]; then
     du -sh "$REPO_DIR" 2>/dev/null | sed 's/^/     /'
-    printf '  删除安装目录 %s（回车删除，输入 n 保留）: ' "$REPO_DIR"
-    local dans=""
-    read -r dans 2>/dev/null || dans=""
-    case "$dans" in
-      n|N|no|NO|否) note "保留安装目录 $REPO_DIR" ;;
-      *)
-        rm -rf "$REPO_DIR" && ok "已删除 $REPO_DIR" || { err "删除失败"; fail=1; }
-        ;;
-    esac
+    rm -rf "$REPO_DIR" 2>/dev/null && ok "已删除 $REPO_DIR" || { err "删除失败：$REPO_DIR"; fail=1; }
   else
-    note "安装目录不存在，跳过"
+    ok "安装目录不存在"
   fi
 
-  title "[5/5] 结果"
-  if [ "$fail" -eq 0 ]; then
-    ok "卸载流程完成"
+  # ---- 6. 脚本本体：保留 ----
+  title "[6/6] 脚本本体"
+  note "$self"
+  if [ -f "$self" ]; then
+    ok "保留脚本本体（未删除），以后重装直接跑它即可"
   else
-    warn "部分步骤未成功，请按上面提示手动处理"
+    note "脚本本体不在 $self"
   fi
-  note "如需恢复，重新执行 deploy 即可"
+
+  # ---- 复查：四项必须全空 ----
+  title "复查"
+  local left=0
+  if crontab -l 2>/dev/null | grep -qi reanchor; then warn "crontab 仍有条目"; left=1; else ok "crontab 干净"; fi
+  for n in m c l v ipr; do
+    if command -v "$n" >/dev/null 2>&1; then
+      if type -a "$n" 2>/dev/null | grep -qi reanchor; then warn "命令 $n 仍在：$(type -p "$n")"; left=1; fi
+    fi
+  done
+  [ "$left" -eq 0 ] && ok "m / c / l / v / ipr 均已不存在"
+  [ -f "$CONF" ] && { warn "配置文件仍在：$CONF"; left=1; } || ok "配置已清"
+  [ -e "$DATA_DIR" ] && { warn "数据目录仍在：$DATA_DIR"; left=1; } || ok "数据已清"
+  [ -e "$REPO_DIR" ] && { warn "安装目录仍在：$REPO_DIR"; left=1; } || ok "引擎已清"
+  [ -f "$self" ] && ok "脚本本体保留：$self" || note "脚本本体不在此位置"
+
+  title "卸载结果"
+  if [ "$fail" -eq 0 ] && [ "$left" -eq 0 ]; then
+    ok "全部清干净：cron、进程、命令、别名、配置、数据、引擎"
+    note "脚本本体保留未删，重装直接：bash $SCRIPT_NAME"
+    note "当前终端已生效；其它开着的窗口重开一次即可"
+  else
+    warn "有项目未清掉，见上面标注，按提示手动处理"
+  fi
+  note "要换最新版再重装：重新下载覆盖本文件再跑；只想重装：bash $self"
+  note "下载：curl -fL# -o $self '${REPO_URL:-https://github.com/jiuyu6/google_ip}/raw/main/reanchor.sh' && chmod +x $self && $self"
   return 0
 }
 
