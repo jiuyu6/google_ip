@@ -57,7 +57,7 @@
 set -u
 
 # ---------------- 版本 ----------------
-VERSION="v1.4"                      # 面板 / 脚本版本号，显示在横幅与巡检页标题
+VERSION="v1.8"                      # 面板 / 脚本版本号，显示在横幅与巡检页标题
 
 # ---------------- 可修改配置 ----------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
@@ -73,6 +73,7 @@ BIND_IP=""                          # 多 IP 机器锁出网口（对应官方 -
 REPO_URL="https://github.com/jiuyu6/google_ip"   # 拉取源（改这里即可换仓库）
 UV_BIN="${UV_BIN:-}"                 # uv 路径；留空＝自动探测（PATH 与常见安装位置），都没有才退 python3
 UV_INDEX="${UV_INDEX:-}"           # uv 装包用的索引；留空＝官方 PyPI，同步成功后会写回这里锁定
+ASSUME_YES="${ASSUME_YES:-0}"         # 1=不再逐项确认（auto -y 时置 1）
 NET_STAT="${NET_STAT:-1}"             # 1=匿名上报计数（只发/只取数字，不含任何主机信息）；0=完全关闭
 NET_NS="jiuyu6-reanchor"              # 全网计数器命名空间
 WRAPPER_BIN="/usr/local/bin/ipr"    # 系统快捷入口（任意目录敲 ipr 进菜单）
@@ -210,14 +211,17 @@ confirm() {
   printf '  %s（%s）%s [%s]: ' "$DIM" "$hint" "$N" "$def"
   # 单键响应，不用敲回车；回车 = 默认值
   ans=""
-  read -rn1 ans 2>/dev/null || ans=""
-  # 把可能跟着敲进来的字符（比如 y 后面顺手带了个回车）清掉
-  while read -t 0.05 -rn1 _ 2>/dev/null; do :; done
+  IFS= read -r ans 2>/dev/null || ans=""
+  ans="$(printf '%s' "$ans" | tr -d ' \t\r\n')"
+  ans="${ans:0:1}"
   [ -z "$ans" ] && ans="$def"
   printf '\n'
   case "$ans" in y|Y|yes|YES) printf '  %s→ 是%s\n' "$DIM" "$N"; return 0 ;;
-                 *)           printf '  %s→ 否，继续%s\n' "$DIM" "$N"; return 1 ;; esac
+                 *)           printf '  %s→ 否%s\n' "$DIM" "$N"; return 1 ;; esac
 }
+
+# 交互确认的薄封装：-y / ASSUME_YES=1 时一律放行
+ask_ok() { [ "${ASSUME_YES:-0}" = "1" ] && return 0; confirm "$1" y; }
 
 # ---------------- 首次配置（安装时一次问完，写进 reanchor.conf） ----------------
 ask_var() {
@@ -1582,21 +1586,7 @@ do_panel() {
   fi
 
   # ---- 使用统计（本机读文件、全网只读缓存，不联网）----
-  local ut=0 ustr=""
-  [ -s "$USAGE_LOG" ] && ut="$(wc -l < "$USAGE_LOG" | tr -d ' ')"
-  if [ "${NET_STAT:-1}" = "0" ]; then
-    ustr="本机 ${BD}${ut}${N} 次  ${DIM}· 全网上报已关（NET_STAT=0）${N}"
-  else
-    local gins guse
-    gins="$(net_get install -1 2>/dev/null || true)"
-    guse="$(net_get use -1 2>/dev/null || true)"
-    if [ -n "$gins$guse" ]; then
-      ustr="本机 ${BD}${ut}${N} 次   ${DIM}· 全网部署 ${N}${BD}${gins:-?}${N}${DIM} / 运行 ${N}${BD}${guse:-?}${N}"
-    else
-      ustr="本机 ${BD}${ut}${N} 次   ${DIM}· 全网数字未读取（bash $SCRIPT_NAME stats）${N}"
-    fi
-  fi
-  row "使用统计" "$ustr"
+  row "使用统计" "$(usage_brief)"
   printf '\n'
 }
 
@@ -1974,6 +1964,16 @@ geo_cache_line() {
   age=$(( ( $(date +%s) - ${ts:-0} ) / 60 ))
   printf '%s|%s|%s|%s' "$ip" "${cc:-?}" "${city:-?}" "$age"
 }
+
+# 统一按行读：输入字符后回车生效（电脑、手机行为一致）；直接回车＝空，交给调用方处理
+read_choice() {
+  local ch=""
+  IFS= read -r ch 2>/dev/null || return 1
+  ch="$(printf '%s' "$ch" | tr -d ' \t\r\n')"
+  printf '%s' "${ch:0:1}"
+  return 0
+}
+
 menu() {
   # Ctrl+C 直接退出（不再当刷新用）
   trap 'printf "\n\n  已退出（配置不受影响，随时 bash %s 再进）\n\n" "$SCRIPT_NAME"; exit 0' INT
@@ -1999,6 +1999,7 @@ menu() {
     fi
     printf '  %s协议族%s  %s\n' "$DIM" "$N" "$(ipver_label)"
     printf '  %s安装目录%s  %s%s%s\n' "$DIM" "$N" "$C" "$(repo_state)" "$N"
+    printf '  %s使用统计%s  %s\n' "$DIM" "$N" "$(usage_brief)"
     printf '  %s\n' "$SEP"
     printf '   %s1%s  部署 / 更新      %s拉仓库、查依赖、写定时、校验区域、跑首轮%s\n' "$B$BD" "$N" "$DIM" "$N"
     printf '   %s2%s  巡检面板        %s只看状态与统计；归属过期会自动刷一次%s\n' "$B$BD" "$N" "$DIM" "$N"
@@ -2025,10 +2026,10 @@ menu() {
     printf '  %s退出脚本后：shell 里 %sm%s 主菜单 · %sc%s 巡检面板 · %sl%s 日志%s\n' \
       "$DIM" "$G$BD" "$N" "$G$BD" "$N" "$G$BD" "$N" "$DIM"
     printf '\n'
-    printf '  请选择 %s[0-9]%s（回车刷新，Ctrl+C 退出）: ' "$C" "$N"
-    ch=""; rrc=0
-    read -rn1 ch 2>/dev/null || rrc=$?
-    if [ "$rrc" -gt 128 ]; then          # Ctrl+C：直接退出
+    printf '  请选择 %s[0-9]%s（输入后回车 · 直接回车刷新 · 0 退出 · Ctrl+C 退出）: ' "$C" "$N"
+    ch="$(read_choice)"
+    rrc=$?
+    if [ "$ch" = "__INT__" ]; then       # Ctrl+C：直接退出
       printf '\n\n  已退出（配置不受影响，随时 bash %s 再进）\n\n' "$SCRIPT_NAME"
       exit 0
     elif [ "$rrc" -ne 0 ]; then          # EOF / 无输入：正常退出
@@ -2097,7 +2098,11 @@ net_get() {
       fi
     fi
   fi
-  [ "$ttl" -lt 0 ] && return 1
+  # ttl<0：面板/菜单用。缓存还没有时顺手在后台拉一次，本次先不显示，绝不阻塞
+  if [ "$ttl" -lt 0 ]; then
+    net_get "$k" 30 >/dev/null 2>&1 &
+    return 1
+  fi
   [ "${NET_STAT:-1}" = "0" ] && return 1
   val="$(curl -fsS -m 5 "https://abacus.jasoncameron.dev/get/$NET_NS/$k" 2>/dev/null \
         | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
@@ -2105,6 +2110,22 @@ net_get() {
   mkdir -p "$DATA_DIR" 2>/dev/null
   printf '%s|%s\n' "$now" "$val" > "$f" 2>/dev/null
   printf '%s' "$val"
+}
+
+# 面板与菜单共用的一行摘要（只读缓存，不联网）
+usage_brief() {
+  local n=0 i u
+  [ -s "$USAGE_LOG" ] && n="$(wc -l < "$USAGE_LOG" | tr -d ' ')"
+  if [ "${NET_STAT:-1}" = "0" ]; then
+    printf '本机 %s 次 · 全网上报已关' "$n"; return 0
+  fi
+  i="$(net_get install -1 2>/dev/null || true)"
+  u="$(net_get use -1 2>/dev/null || true)"
+  if [ -n "${i}${u}" ]; then
+    printf '本机 %s 次 · 全网部署 %s / 运行 %s' "$n" "${i:-?}" "${u:-?}"
+  else
+    printf '本机 %s 次 · 全网数字待读取（bash %s stats）' "$n" "$SCRIPT_NAME"
+  fi
 }
 
 usage_label() {
@@ -2185,7 +2206,11 @@ do_stats() {
 # 目录没有就 clone；命令写法始终是官方的 uv run python reanchor.py …
 ensure_uv() {
   detect_uv && { ok "uv 已就绪：$UV_RESOLVED"; return 0; }
-  warn "没找到 uv，自动安装（顺序：官方脚本 → pip → 官方二进制）"
+  warn "没找到 uv"
+  ask_ok "现在自动安装 uv（官方脚本 → pip → 官方二进制）？" || {
+    warn "跳过安装：后面只能用系统 python3，curl_cffi 多半装不上"
+    return 1
+  }
 
   if command -v curl >/dev/null 2>&1 && \
      curl -LsSf --max-time 90 https://astral.sh/uv/install.sh 2>/dev/null | sh >/dev/null 2>&1; then
@@ -2238,7 +2263,8 @@ ensure_python() {
     ok "Python 满足要求：$("$UV_RESOLVED" python find '>=3.10' 2>/dev/null)"
     return 0
   fi
-  warn "本机 Python 低于 3.10，用 uv 托管一个（官方 python-build-standalone）"
+  warn "本机 Python 低于 3.10"
+  ask_ok "用 uv 下载并托管 Python 3.12（约 30–40MB）？" || return 1
   if "$UV_RESOLVED" python install 3.12 >/dev/null 2>&1; then
     ok "已装好 Python 3.12（uv 托管）"
     return 0
@@ -2254,8 +2280,29 @@ ensure_python() {
 }
 
 do_auto() {
-  title "一键部署（按实际环境自愈，不提问）"
-  note "安装目录 $REPO_DIR   数据目录 $DATA_DIR"
+  case "${1:-}" in -y|--yes) ASSUME_YES=1 ;; esac
+  title "一键部署（回车静默 / m 手动逐步确认）"
+  printf '\n'
+  printf '  %s这次会做%s\n' "$BD" "$N"
+  printf '   1. 安装目录   %s（没有就 clone，有就 git pull）\n' "$REPO_DIR"
+  printf '   2. 依赖       uv（缺了自动装）+ Python 3.10+ + curl_cffi\n'
+  printf '   3. 区域       %s（装完按出口 IP 再核对）\n' "${REGION:-US-San_Jose}"
+  printf '   4. 定时任务   每 %s 分钟一轮，写进当前 root 的 crontab\n' "${CRON_STEP:-20}"
+  printf '   5. 快捷命令   m / c / l 写进 /usr/local/bin\n'
+  printf '   6. 首轮       后台跑一轮（约 6–10 分钟）\n'
+  printf '  %s数据目录 %s%s\n' "$DIM" "$DATA_DIR" "$N"
+  # 全程只问这一次：回车=静默全自动；m=手动，后面每一步都问
+  if [ "${ASSUME_YES:-0}" != "1" ]; then
+    local mode=""
+    printf '  %s开始吗？直接回车 = 静默全自动安装 · 输入 m 再回车 = 手动逐步确认%s\n' "$Y" "$N"
+    printf '  请选择 [回车]: '
+    mode="$(read_choice)"
+    printf '\n'
+    case "$mode" in
+      m|M) ASSUME_YES=0; printf '  %s→ 手动模式：每一步都会问你%s\n' "$DIM" "$N" ;;
+      *)   ASSUME_YES=1; printf '  %s→ 静默全自动：一次跑完，不再打断%s\n' "$DIM" "$N" ;;
+    esac
+  fi
   printf '\n'
 
   ensure_uv || return 1
@@ -2265,11 +2312,16 @@ do_auto() {
   mkdir -p "$DATA_DIR" 2>/dev/null
   detect_repo || true
   if [ -d "$REPO_DIR/.git" ]; then
-    git -C "$REPO_DIR" pull --ff-only >/dev/null 2>&1 && ok "已更新：$REPO_DIR" || warn "git pull 未成功，用现有代码继续"
+    if ask_ok "从这里 git pull 更新代码？$REPO_DIR"; then
+      git -C "$REPO_DIR" pull --ff-only >/dev/null 2>&1 && ok "已更新：$REPO_DIR" || warn "git pull 未成功，用现有代码继续"
+    else
+      note "跳过更新，用现有代码继续"
+    fi
   elif [ -f "$REPO_DIR/reanchor.py" ]; then
     ok "已有 reanchor.py：$REPO_DIR"
   else
     command -v git >/dev/null 2>&1 || { err "没装 git：yum install -y git / apt install -y git"; return 1; }
+    ask_ok "克隆仓库到 $REPO_DIR？" || { note "已跳过，退出部署"; return 1; }
     if git clone "$REPO_URL" "$REPO_DIR" >/dev/null 2>&1; then
       ok "克隆完成：$REPO_DIR"
     else
@@ -2280,7 +2332,11 @@ do_auto() {
   [ -f "$REPO_DIR/reanchor.py" ] || { err "目录里没有 reanchor.py"; return 1; }
 
   title "[2/6] 依赖"
-  uv_sync || true
+  if ask_ok "现在 uv sync 安装依赖（curl_cffi 等）？"; then
+    uv_sync || true
+  else
+    note "跳过安装，直接检查现有依赖"
+  fi
   local r; r="$(runner)"
   if ( cd "$REPO_DIR" && $r -c "import curl_cffi" >/dev/null 2>&1 ); then
     ok "curl_cffi 可用（$( cd "$REPO_DIR" && $r -c "import curl_cffi;print(curl_cffi.__version__)" 2>/dev/null )）"
@@ -2301,16 +2357,42 @@ do_auto() {
   fi
   ask_ipver
   CRON_STEP="${CRON_STEP:-20}"
-  write_conf >/dev/null 2>&1 && ok "配置已写入：$CONF"
+  if ask_ok "按以上配置写入 ${CONF}？（region=$REGION，ip-version=${IP_VERSION:-跟随系统}，周期=${CRON_STEP} 分钟）"; then
+    write_conf >/dev/null 2>&1 && ok "配置已写入：$CONF"
+  else
+    note "配置未写入，沿用 ${CONF} 里原有值"
+  fi
 
   title "[4/6] 定时任务"
+  local newline oldline
+  newline="*/$CRON_STEP * * * * cd $REPO_DIR && $r reanchor.py $(run_args) >/dev/null 2>&1"
+  oldline="$(crontab -l 2>/dev/null | grep 'reanchor.py run' | head -n1)"   # 先记下来再删，否则永远问不到
   cron_drop_reanchor
   local cur
   cur="$(crontab -l 2>/dev/null)"
-  { [ -n "$cur" ] && printf '%s\n' "$cur"; \
-    echo "*/$CRON_STEP * * * * cd $REPO_DIR && $r reanchor.py $(run_args) >/dev/null 2>&1"; } | cron_write
+  local do_write=1
+  if [ -n "$oldline" ] && [ "$oldline" != "$newline" ]; then
+    note "原有：$oldline"
+    note "将改：$newline"
+    if ! ask_ok "覆盖这条定时任务？"; then do_write=0; fi
+  elif [ "${ASSUME_YES:-0}" != "1" ]; then
+    note "将写入：$newline"
+    if ! ask_ok "写入这条定时任务？"; then do_write=0; fi
+  fi
+  if [ "$do_write" -eq 1 ]; then
+    { [ -n "$cur" ] && printf '%s\n' "$cur"; printf '%s\n' "$newline"; } | cron_write
+    ok "定时任务已写入（每 $CRON_STEP 分钟）"
+  else
+    # 拒绝覆盖：把刚才删掉的原任务原样放回去，不能让它凭空消失
+    { [ -n "$cur" ] && printf '%s\n' "$cur"; printf '%s\n' "$oldline"; } | cron_write
+    warn "保留原定时任务（未改用新参数）"
+  fi
   crontab -l 2>/dev/null | grep "reanchor.py run" | sed 's/^/     /'
-  install_wrapper || true
+  if ask_ok "写入 m / c / l 三个快捷命令到 /usr/local/bin ？"; then
+    install_wrapper || true
+  else
+    note "跳过快捷命令，之后可用 bash $SCRIPT_NAME fix 重建"
+  fi
 
   title "[5/6] 区域校验"
   do_verify no || true
@@ -2320,6 +2402,8 @@ do_auto() {
     note "已跳过首轮（REANCHOR_SKIP_RUN=1）"
   elif pgrep -f "reanchor.py run" >/dev/null 2>&1; then
     warn "已有一轮在跑，跳过"
+  elif ! ask_ok "现在后台启动首轮？"; then
+    note "已跳过首轮；之后可用菜单 5 或 bash $SCRIPT_NAME run"
   else
     ( cd "$REPO_DIR" && nohup $r reanchor.py $(run_args) >> "$DATA_DIR/launch.log" 2>&1 & ) >/dev/null 2>&1
     sleep 1
@@ -2345,7 +2429,7 @@ fi
 case "${1:-}" in
   check|c|C)  do_panel ;;
   deploy)     do_deploy ;;
-  auto|install) do_auto ;;
+  auto|install) do_auto "${2:-}" ;;
   verify|v|V) do_verify "${2:-ask}" ;;
   log|l|L)    do_log ;;
   run)        do_run ;;
