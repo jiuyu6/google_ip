@@ -57,7 +57,7 @@
 set -u
 
 # ---------------- 版本 ----------------
-VERSION="v1.0"                      # 面板 / 脚本版本号，显示在横幅与巡检页标题
+VERSION="v1.4"                      # 面板 / 脚本版本号，显示在横幅与巡检页标题
 
 # ---------------- 可修改配置 ----------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
@@ -71,7 +71,10 @@ CRON_STEP="20"                      # 每 N 分钟一轮
 IP_VERSION=""                       # 双栈机器填 4 或 6（对应官方 --ip-version），单栈留空
 BIND_IP=""                          # 多 IP 机器锁出网口（对应官方 --bind），单 IP 留空
 REPO_URL="https://github.com/jiuyu6/google_ip"   # 拉取源（改这里即可换仓库）
-UV_BIN="/root/.local/bin/uv"        # uv 路径，没有会自动退化为 python3
+UV_BIN="${UV_BIN:-}"                 # uv 路径；留空＝自动探测（PATH 与常见安装位置），都没有才退 python3
+UV_INDEX="${UV_INDEX:-}"           # uv 装包用的索引；留空＝官方 PyPI，同步成功后会写回这里锁定
+NET_STAT="${NET_STAT:-1}"             # 1=匿名上报计数（只发/只取数字，不含任何主机信息）；0=完全关闭
+NET_NS="jiuyu6-reanchor"              # 全网计数器命名空间
 WRAPPER_BIN="/usr/local/bin/ipr"    # 系统快捷入口（任意目录敲 ipr 进菜单）
 GEO_API="http://ip-api.com/json/?fields=status,countryCode,city,timezone,query,lat,lon"
 
@@ -95,6 +98,58 @@ if [ "${HOTKEY_PANEL:-}" = "c" ]; then
   fi
 fi
 # -------------------------------------------
+
+# uv 自动探测：配置/环境变量写死的 → PATH → 常见安装位置。
+# 只决定“用哪个 uv”，命令写法仍严格照官方：uv sync / uv run python reanchor.py …
+detect_uv() {
+  local c
+  UV_RESOLVED=""
+  if [ -n "${UV_BIN:-}" ] && [ -x "$UV_BIN" ]; then UV_RESOLVED="$UV_BIN"; return 0; fi
+  c="$(command -v uv 2>/dev/null)" || c=""
+  if [ -n "$c" ] && [ -x "$c" ]; then UV_RESOLVED="$c"; return 0; fi
+  for c in "$HOME/.local/bin/uv" /root/.local/bin/uv /usr/local/bin/uv \
+           /usr/bin/uv /root/.cargo/bin/uv /snap/bin/uv; do
+    if [ -x "$c" ]; then UV_RESOLVED="$c"; return 0; fi
+  done
+  return 1
+}
+UV_RESOLVED=""
+detect_uv || true
+
+# 索引：锁定的值优先；空着就用官方 PyPI。写进环境变量，uv 子命令（含 cron 里的 uv run）都吃这个
+if [ -n "${UV_INDEX:-}" ]; then
+  export UV_DEFAULT_INDEX="$UV_INDEX"
+  export UV_INDEX_URL="$UV_INDEX"
+fi
+
+# 按顺序试索引，第一个成功的锁进配置（官方 → 清华 → 阿里云）
+UV_INDEX_CANDIDATES="https://pypi.org/simple https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.aliyun.com/pypi/simple"
+uv_sync() {
+  [ -n "${UV_RESOLVED:-}" ] && [ -x "$UV_RESOLVED" ] || return 1
+  [ -d "$REPO_DIR" ] || return 1
+  mkdir -p "$DATA_DIR" 2>/dev/null
+  local log idx rc tried=""
+  log="$DATA_DIR/uv-sync.log"
+  for idx in ${UV_INDEX:-} $UV_INDEX_CANDIDATES; do
+    case " $tried " in *" $idx "*) continue ;; esac
+    tried="$tried $idx"
+    ( cd "$REPO_DIR" && UV_DEFAULT_INDEX="$idx" UV_INDEX_URL="$idx" \
+        UV_HTTP_TIMEOUT=30 "$UV_RESOLVED" sync ) >"$log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      UV_INDEX="$idx"
+      export UV_DEFAULT_INDEX="$idx" UV_INDEX_URL="$idx"
+      ok "uv sync 完成（索引 ${idx}，已锁定）"
+      write_conf >/dev/null 2>&1 || true
+      return 0
+    fi
+    [ "$idx" != "$(printf '%s' "${UV_INDEX_CANDIDATES}" | awk '{print $1}')" ] && \
+      warn "索引 ${idx} 失败（退出码 ${rc}），换下一个"
+  done
+  warn "所有索引都没成功，最后一次输出（完整日志：$log）："
+  tail -n 8 "$log" 2>/dev/null | sed 's/^/     /'
+  return 1
+}
 
 SCRIPT_NAME="$(basename "$0")"
 LOG="$DATA_DIR/reanchor.log"          # 官方脚本自己写的运行日志
@@ -185,6 +240,8 @@ write_conf() {
     printf 'CRON_STEP="%s"\n'     "$CRON_STEP"
     printf 'IP_VERSION="%s"\n'    "$IP_VERSION"
     printf 'BIND_IP="%s"\n'       "$BIND_IP"
+    printf 'UV_INDEX="%s"\n'        "$UV_INDEX"
+    printf 'NET_STAT="%s"\n'       "$NET_STAT"
     printf 'HOTKEY_PANEL="%s"\n'  "$HOTKEY_PANEL"
     printf 'HOTKEY_LOG="%s"\n'    "$HOTKEY_LOG"
     printf 'HOTKEY_VERIFY="%s"\n' "$HOTKEY_VERIFY"
@@ -227,6 +284,12 @@ do_about() {
   printf '    配置        %s%s%s\n' "$C" "$CONF" "$N"
   printf '    数据        %s%s%s（reanchor.log / probe_history.jsonl）\n' "$C" "${DATA_DIR:-$HOME/.ip-reanchor}" "$N"
   printf '    许可        与原项目一致，以原仓库 LICENSE 为准\n'
+  printf '\n'
+
+  printf '  %s使用统计%s\n' "$BD$C" "$N"
+  printf '    %sbash %s stats%s          本机次数（精确）+ 全网部署/运行次数（匿名计数）\n' "$C" "$SCRIPT_NAME" "$N"
+  printf '    %s本机明细写在 %s，只是本地文件；全网只发一个 HTTP GET，不带主机信息%s\n' "$DIM" "$USAGE_LOG" "$N"
+  printf '    %s不想参与：编辑 %s 把 NET_STAT 改成 0%s\n' "$DIM" "$CONF" "$N"
   printf '\n'
 
   printf '  %s卸载与重装%s\n' "$BD$C" "$N"
@@ -875,8 +938,8 @@ ensure_conf() {
 
 # ---------------- 运行器 / 区域工具 ----------------
 runner() {
-  if [ -x "$UV_BIN" ]; then
-    printf '%s' "$UV_BIN run python"
+  if [ -n "${UV_RESOLVED:-}" ] && [ -x "$UV_RESOLVED" ]; then
+    printf '%s run python' "$UV_RESOLVED"
   elif command -v python3 >/dev/null 2>&1; then
     printf 'python3'
   else
@@ -1517,6 +1580,23 @@ do_panel() {
   else
     row "当前结论" "${G}信号在改善${N}   ${DIM}已有 $c_OK 次 OK，别停 cron${N}"
   fi
+
+  # ---- 使用统计（本机读文件、全网只读缓存，不联网）----
+  local ut=0 ustr=""
+  [ -s "$USAGE_LOG" ] && ut="$(wc -l < "$USAGE_LOG" | tr -d ' ')"
+  if [ "${NET_STAT:-1}" = "0" ]; then
+    ustr="本机 ${BD}${ut}${N} 次  ${DIM}· 全网上报已关（NET_STAT=0）${N}"
+  else
+    local gins guse
+    gins="$(net_get install -1 2>/dev/null || true)"
+    guse="$(net_get use -1 2>/dev/null || true)"
+    if [ -n "$gins$guse" ]; then
+      ustr="本机 ${BD}${ut}${N} 次   ${DIM}· 全网部署 ${N}${BD}${gins:-?}${N}${DIM} / 运行 ${N}${BD}${guse:-?}${N}"
+    else
+      ustr="本机 ${BD}${ut}${N} 次   ${DIM}· 全网数字未读取（bash $SCRIPT_NAME stats）${N}"
+    fi
+  fi
+  row "使用统计" "$ustr"
   printf '\n'
 }
 
@@ -1558,24 +1638,26 @@ do_deploy() {
   fi
 
   title "[2/6] 依赖检查（官方：uv sync）"
+  mkdir -p "$DATA_DIR" 2>/dev/null
+  ensure_uv || true
+  ensure_python || true
   local r
   r="$(runner)"
   note "运行器：$r"
 
-  if [ -x "$UV_BIN" ]; then
-    if ( cd "$REPO_DIR" && "$UV_BIN" sync >/dev/null 2>&1 ); then
-      ok "uv sync 完成（按 uv.lock 建 .venv）"
-    else
-      warn "uv sync 未成功，尝试继续"
-    fi
+  if [ -n "${UV_RESOLVED:-}" ] && [ -x "$UV_RESOLVED" ]; then
+    note "uv：$UV_RESOLVED"
+    note "索引：${UV_INDEX:-自动（官方 → 清华 → 阿里云）}"
+    uv_sync || true
+  fi
+
+  # 官方自检命令之前先确保真的能 import（uv 刚装上时尤其要验）
+  if ( cd "$REPO_DIR" && $r -c "import curl_cffi" >/dev/null 2>&1 ); then
+    ok "curl_cffi 可用（指纹伪装与 --ip-version 生效）"
   else
-    warn "未找到 uv：$UV_BIN"
-    note "官方要求用 uv 管理依赖，请先按官方文档安装 uv"
-    if ( cd "$REPO_DIR" && python3 -c "import curl_cffi" >/dev/null 2>&1 ); then
-      ok "curl_cffi 已存在于系统 Python"
-    else
-      warn "curl_cffi 不可用，运行可能失败"
-    fi
+    err "curl_cffi 不可用：会退化成普通 Python 传输，指纹与 UA 对不齐"
+    note "先看 uv 同步日志：tail -n 20 $DATA_DIR/uv-sync.log"
+    note "手动修（官方写法）：cd $REPO_DIR && ${UV_RESOLVED:-uv} sync"
   fi
 
   # 官方自检命令：regions 能正常输出 67 个城市即依赖就绪
@@ -1938,6 +2020,7 @@ menu() {
     printf '  %s└──────────────────────────────────────────────%s\n' "$DIM" "$N"
     printf '\n'
     printf '  %s改配置：bash %s setup   或编辑 %s%s\n' "$DIM" "$SCRIPT_NAME" "$CONF" "$N"
+    printf '  %s使用统计：bash %s stats   本机次数 + 全网部署/运行次数%s\n' "$DIM" "$SCRIPT_NAME" "$N"
     printf '  %s操作提示：按数字执行 · 直接回车刷新本页 · 0 退出 · 每个页面按回车即可返回%s\n' "$DIM" "$N"
     printf '  %s退出脚本后：shell 里 %sm%s 主菜单 · %sc%s 巡检面板 · %sl%s 日志%s\n' \
       "$DIM" "$G$BD" "$N" "$G$BD" "$N" "$G$BD" "$N" "$DIM"
@@ -1971,10 +2054,298 @@ menu() {
   done
 }
 
+# ---------------- 使用统计（本机精确 + 全网匿名计数） ----------------
+USAGE_LOG="$DATA_DIR/usage.log"
+
+# 本机记一笔：只追加一行 epoch<TAB>动作，失败静默，不影响任何流程
+usage_log() {
+  [ -n "${DATA_DIR:-}" ] || return 0
+  local k="${1:-other}"
+  case "$k" in                       # 别名归一，避免 c/check 记成两条
+    c|check|C)  k="check" ;;
+    l|log|L)    k="log" ;;
+    v|verify)   k="verify" ;;
+    m|menu)     k="menu" ;;
+    st|use)     k="stats" ;;
+    a|info)     k="about" ;;
+    install)    k="auto" ;;
+  esac
+  mkdir -p "$DATA_DIR" 2>/dev/null || return 0
+  printf '%s\t%s\n' "$(date +%s)" "$k" >>"$USAGE_LOG" 2>/dev/null || true
+  return 0
+}
+
+# 全网计数：打点（fire-and-forget，超时 4 秒，后台，绝不等它）
+net_hit() {
+  [ "${NET_STAT:-1}" = "0" ] && return 0
+  ( curl -fsS -m 4 "https://abacus.jasoncameron.dev/hit/$NET_NS/$1" >/dev/null 2>&1 & ) >/dev/null 2>&1
+  return 0
+}
+
+# 全网计数：读取（带缓存，默认 30 分钟；取不到就回空）
+net_get() {
+  local k="$1" ttl="${2:-30}" f now ts val
+  f="$DATA_DIR/netcnt_$k"
+  now="$(date +%s)"
+  if [ -f "$f" ]; then
+    IFS='|' read -r ts val < "$f" 2>/dev/null
+    if [ -n "${ts:-}" ]; then
+      # ttl<0：只读缓存（面板用，绝不联网）
+      if [ "$ttl" -lt 0 ]; then printf '%s' "$val"; return 0; fi
+      if [ "$ttl" -gt 0 ] && [ $(( (now - ts) / 60 )) -lt "$ttl" ]; then
+        printf '%s' "$val"; return 0
+      fi
+    fi
+  fi
+  [ "$ttl" -lt 0 ] && return 1
+  [ "${NET_STAT:-1}" = "0" ] && return 1
+  val="$(curl -fsS -m 5 "https://abacus.jasoncameron.dev/get/$NET_NS/$k" 2>/dev/null \
+        | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+  [ -z "$val" ] && return 1
+  mkdir -p "$DATA_DIR" 2>/dev/null
+  printf '%s|%s\n' "$now" "$val" > "$f" 2>/dev/null
+  printf '%s' "$val"
+}
+
+usage_label() {
+  case "$1" in
+    menu|m)            printf '主菜单' ;;
+    check|c)           printf '巡检面板' ;;
+    deploy)            printf '部署 / 更新' ;;
+    auto|install)      printf '一键部署' ;;
+    verify|v)          printf '区域校验' ;;
+    log|l)             printf '查看日志' ;;
+    run)               printf '手动跑一轮' ;;
+    clear)             printf '清空统计' ;;
+    cmd)               printf '原库命令' ;;
+    setup)             printf '配置向导' ;;
+    fix|links)         printf '修复快捷命令' ;;
+    uninstall)         printf '卸载' ;;
+    about)             printf '关于' ;;
+    stats)             printf '使用统计' ;;
+    *)                 printf '%s' "$1" ;;
+  esac
+}
+
+do_stats() {
+  local ns="${1:-}"
+  title "使用统计"
+  printf '\n'
+  printf '  %s本机（精确，写在 %s）%s\n' "$BD" "$USAGE_LOG" "$N"
+
+  if [ ! -s "$USAGE_LOG" ]; then
+    note "还没有记录 —— 这个版本之后的每次调用都会记一笔（升级前的不计入）"
+  else
+    local total days first last
+    total="$(wc -l < "$USAGE_LOG" | tr -d ' ')"
+    days="$(cut -f1 "$USAGE_LOG" | while read -r _ts; do date -d "@${_ts}" '+%F' 2>/dev/null; done | sort -u | wc -l | tr -d ' ')"
+    first="$(head -n1 "$USAGE_LOG" | cut -f1)"
+    last="$(tail -n1 "$USAGE_LOG" | cut -f1)"
+    printf '  %-14s %s 次\n' "累计调用" "$total"
+    printf '  %-14s %s 天\n' "使用天数" "${days:-1}"
+    printf '  %-14s %s\n' "首次" "$(date -d "@${first:-0}" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+    printf '  %-14s %s\n' "最近" "$(date -d "@${last:-0}" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+    printf '\n  %s各动作次数%s\n' "$BD" "$N"
+    local k v lbl bw
+    bw=18
+    while read -r k v; do
+      [ -z "$k" ] && continue
+      lbl="$(usage_label "$k")"
+      printf '   %s%-12s%s %s%4s%s  %s%s%s\n' "$BD" "$lbl" "$N" "$C" "$v" "$N" \
+        "$DIM" "$(bar "$v" "$total" "$bw")" "$N"
+    done < <(cut -f2 "$USAGE_LOG" | sort | uniq -c | sort -rn | awk '{print $2, $1}')
+  fi
+
+  printf '\n'
+  printf '  %s全网（匿名计数，只统计次数）%s\n' "$BD" "$N"
+  if [ "${NET_STAT:-1}" = "0" ]; then
+    note "已关闭上报（NET_STAT=0）：本机不发送、也不读取全网数字"
+    note "想恢复：编辑 ${CONF} 把 NET_STAT 改成 1"
+  else
+    local ins use ci cu
+    ins="$(net_get install 30 || true)"
+    use="$(net_get use 30 || true)"
+    printf '  %-14s %s\n' "部署次数" "${ins:-取不到（网络或服务不可达）}"
+    printf '  %-14s %s\n' "运行次数" "${use:-取不到（网络或服务不可达）}"
+    note "口径：部署=每次 auto/部署成功；运行=每次脚本被调用；同一台反复用也会累加"
+    note "只发一个 HTTP GET，不带主机名/IP/区域等任何信息；数字每 30 分钟最多读一次"
+  fi
+
+  printf '\n'
+  printf '  %s说明%s\n' "$BD" "$N"
+  printf '   %s· 本机明细是本地文件，想看原始记录：cat %s%s\n' "$DIM" "$USAGE_LOG" "$N"
+  printf '   %s· 清掉本机统计：bash %s clear%s\n' "$DIM" "$SCRIPT_NAME" "$N"
+  printf '\n'
+  [ -n "$ns" ] && return 0
+  return 0
+}
+
+# ---------------- 一键部署（不提问，按实际环境自愈） ----------------
+# 只在缺东西时动手：uv 没有就装、Python <3.10 就用 uv 托管一个、索引不通就换源、
+# 目录没有就 clone；命令写法始终是官方的 uv run python reanchor.py …
+ensure_uv() {
+  detect_uv && { ok "uv 已就绪：$UV_RESOLVED"; return 0; }
+  warn "没找到 uv，自动安装（顺序：官方脚本 → pip → 官方二进制）"
+
+  if command -v curl >/dev/null 2>&1 && \
+     curl -LsSf --max-time 90 https://astral.sh/uv/install.sh 2>/dev/null | sh >/dev/null 2>&1; then
+    detect_uv || true
+  fi
+  if [ -z "${UV_RESOLVED:-}" ] && command -v pip3 >/dev/null 2>&1; then
+    pip3 install -q --break-system-packages uv >/dev/null 2>&1 || pip3 install -q uv >/dev/null 2>&1 || true
+    detect_uv || true
+  fi
+  if [ -z "${UV_RESOLVED:-}" ] && command -v python3 >/dev/null 2>&1; then
+    python3 -m pip install -q --break-system-packages uv >/dev/null 2>&1 || \
+      python3 -m pip install -q uv >/dev/null 2>&1 || true
+    detect_uv || true
+  fi
+  if [ -z "${UV_RESOLVED:-}" ]; then
+    # 最后兜底：直接下官方静态包解到 /usr/local/bin（带一个 GitHub 代理重试）
+    local url tgz arc
+    arc="$(uname -m 2>/dev/null)"; [ "$arc" = "aarch64" ] && arc="aarch64" || arc="x86_64"
+    tgz="$DATA_DIR/uv.tar.gz"; mkdir -p "$DATA_DIR" 2>/dev/null
+    for url in \
+      "https://github.com/astral-sh/uv/releases/latest/download/uv-${arc}-unknown-linux-gnu.tar.gz" \
+      "https://ghfast.top/https://github.com/astral-sh/uv/releases/latest/download/uv-${arc}-unknown-linux-gnu.tar.gz" ; do
+      if curl -fLsS --max-time 120 -o "$tgz" "$url" 2>/dev/null && tar -tzf "$tgz" >/dev/null 2>&1; then
+        tar -xzf "$tgz" -C "$DATA_DIR" >/dev/null 2>&1
+        if [ -f "$DATA_DIR/uv-${arc}-unknown-linux-gnu/uv" ]; then
+          install -m 755 "$DATA_DIR/uv-${arc}-unknown-linux-gnu/uv" /usr/local/bin/uv 2>/dev/null || \
+            cp -f "$DATA_DIR/uv-${arc}-unknown-linux-gnu/uv" "$HOME/.local/bin/uv" 2>/dev/null || true
+        fi
+        detect_uv || true
+        [ -n "${UV_RESOLVED:-}" ] && break
+      fi
+    done
+  fi
+
+  if [ -n "${UV_RESOLVED:-}" ]; then
+    UV_BIN="$UV_RESOLVED"
+    write_conf >/dev/null 2>&1 || true
+    ok "uv 安装完成：$UV_RESOLVED（已写入 ${CONF} 的 UV_BIN）"
+    return 0
+  fi
+  err "uv 装不上（网络全被挡？）"
+  note "手动装：curl -LsSf https://astral.sh/uv/install.sh | sh"
+  note "装完把路径写进 ${CONF}：UV_BIN=\"/实际路径/uv\""
+  return 1
+}
+
+ensure_python() {
+  [ -n "${UV_RESOLVED:-}" ] || return 1
+  if "$UV_RESOLVED" python find '>=3.10' >/dev/null 2>&1; then
+    ok "Python 满足要求：$("$UV_RESOLVED" python find '>=3.10' 2>/dev/null)"
+    return 0
+  fi
+  warn "本机 Python 低于 3.10，用 uv 托管一个（官方 python-build-standalone）"
+  if "$UV_RESOLVED" python install 3.12 >/dev/null 2>&1; then
+    ok "已装好 Python 3.12（uv 托管）"
+    return 0
+  fi
+  warn "默认源下载失败，换镜像再试"
+  if UV_PYTHON_INSTALL_MIRROR="https://registry.npmmirror.com/-/binary/python-build-standalone/" \
+     "$UV_RESOLVED" python install 3.12 >/dev/null 2>&1; then
+    ok "已装好 Python 3.12（镜像源）"
+    return 0
+  fi
+  err "Python 3.10+ 不可用，先手动装一个 python3.10 以上再跑"
+  return 1
+}
+
+do_auto() {
+  title "一键部署（按实际环境自愈，不提问）"
+  note "安装目录 $REPO_DIR   数据目录 $DATA_DIR"
+  printf '\n'
+
+  ensure_uv || return 1
+  ensure_python || true
+
+  title "[1/6] 安装目录"
+  mkdir -p "$DATA_DIR" 2>/dev/null
+  detect_repo || true
+  if [ -d "$REPO_DIR/.git" ]; then
+    git -C "$REPO_DIR" pull --ff-only >/dev/null 2>&1 && ok "已更新：$REPO_DIR" || warn "git pull 未成功，用现有代码继续"
+  elif [ -f "$REPO_DIR/reanchor.py" ]; then
+    ok "已有 reanchor.py：$REPO_DIR"
+  else
+    command -v git >/dev/null 2>&1 || { err "没装 git：yum install -y git / apt install -y git"; return 1; }
+    if git clone "$REPO_URL" "$REPO_DIR" >/dev/null 2>&1; then
+      ok "克隆完成：$REPO_DIR"
+    else
+      err "克隆失败：$REPO_URL"
+      return 1
+    fi
+  fi
+  [ -f "$REPO_DIR/reanchor.py" ] || { err "目录里没有 reanchor.py"; return 1; }
+
+  title "[2/6] 依赖"
+  uv_sync || true
+  local r; r="$(runner)"
+  if ( cd "$REPO_DIR" && $r -c "import curl_cffi" >/dev/null 2>&1 ); then
+    ok "curl_cffi 可用（$( cd "$REPO_DIR" && $r -c "import curl_cffi;print(curl_cffi.__version__)" 2>/dev/null )）"
+  else
+    err "curl_cffi 不可用，动作会降级、--ip-version 不生效"
+    note "手动修：cd $REPO_DIR && uv sync"
+    return 1
+  fi
+
+  title "[3/6] 区域与协议族"
+  auto_region
+  if [ -z "${AR_CC:-}" ]; then
+    warn "出口归属查不到，沿用配置里的 $REGION"
+  elif [ "${CC_UNSUPPORTED:-0}" = "1" ]; then
+    warn "本机出口 ${AR_CC} / ${AR_CITY} 不在官方 67 城内，沿用 $REGION（拉回效果会打折）"
+  else
+    note "实际归属 ${AR_CC} / ${AR_CITY}，当前 region：$REGION"
+  fi
+  ask_ipver
+  CRON_STEP="${CRON_STEP:-20}"
+  write_conf >/dev/null 2>&1 && ok "配置已写入：$CONF"
+
+  title "[4/6] 定时任务"
+  cron_drop_reanchor
+  local cur
+  cur="$(crontab -l 2>/dev/null)"
+  { [ -n "$cur" ] && printf '%s\n' "$cur"; \
+    echo "*/$CRON_STEP * * * * cd $REPO_DIR && $r reanchor.py $(run_args) >/dev/null 2>&1"; } | cron_write
+  crontab -l 2>/dev/null | grep "reanchor.py run" | sed 's/^/     /'
+  install_wrapper || true
+
+  title "[5/6] 区域校验"
+  do_verify no || true
+
+  title "[6/6] 首轮"
+  if [ "${REANCHOR_SKIP_RUN:-0}" = "1" ]; then
+    note "已跳过首轮（REANCHOR_SKIP_RUN=1）"
+  elif pgrep -f "reanchor.py run" >/dev/null 2>&1; then
+    warn "已有一轮在跑，跳过"
+  else
+    ( cd "$REPO_DIR" && nohup $r reanchor.py $(run_args) >> "$DATA_DIR/launch.log" 2>&1 & ) >/dev/null 2>&1
+    sleep 1
+    ok "已启动首轮：$(run_args)"
+    note "日志：$LOG   启动输出：$DATA_DIR/launch.log"
+  fi
+
+  net_hit install
+  printf '\n'
+  ok "一键部署完成"
+  note "看状态：c    主菜单：m    日志：l"
+  note "首次判定要等一轮跑完（约 6–10 分钟）才有记录"
+  return 0
+}
+
 # ---------------- 入口 ----------------
+# 每次被调用记一笔：本机精确写入 usage.log，同时给全网计数 +1（后台、4 秒超时、失败无所谓）
+if [ "${REANCHOR_NO_STAT:-0}" != "1" ]; then
+  usage_log "${1:-menu}"
+  case "${1:-}" in stats|st|use) : ;; *) net_hit use ;; esac
+fi
+
 case "${1:-}" in
   check|c|C)  do_panel ;;
   deploy)     do_deploy ;;
+  auto|install) do_auto ;;
   verify|v|V) do_verify "${2:-ask}" ;;
   log|l|L)    do_log ;;
   run)        do_run ;;
@@ -1989,7 +2360,8 @@ case "${1:-}" in
 
   intro)      show_intro ;;
   uninstall)  do_uninstall ;;
+  stats|st|use) do_stats ;;
   about|info|a) do_about ;;
   ""|-m|menu) menu ;;
-  *) printf '用法: bash %s [check|c|deploy|verify|log|run|clear|cmd|setup|fix|about|uninstall]\n' "$SCRIPT_NAME" ;;
+  *) printf '用法: bash %s [check|c|deploy|auto|verify|log|run|clear|cmd|setup|fix|stats|about|uninstall]\n' "$SCRIPT_NAME" ;;
 esac
